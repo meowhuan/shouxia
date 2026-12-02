@@ -11,6 +11,7 @@ protocol PickupActivityClient: AnyObject {
     var isAuthorized: Bool { get }
     var canStart: Bool { get }
     var activeSessionIDs: [UUID] { get }
+    var currentPageIndex: Int { get }
     func start(session: PickupActivitySession, state: PickupActivityContent) throws
     func update(session: PickupActivitySession, state: PickupActivityContent) async
     func end() async
@@ -18,6 +19,7 @@ protocol PickupActivityClient: AnyObject {
 
 extension PickupActivityClient {
     var isSupported: Bool { true }
+    var currentPageIndex: Int { 0 }
 }
 
 #if os(iOS)
@@ -44,6 +46,13 @@ final class SystemPickupActivityClient: PickupActivityClient {
         Activity<PickupActivityAttributes>.activities.filter {
             Self.isDisplayable($0.activityState)
         }.map(\.attributes.sessionID)
+    }
+
+    var currentPageIndex: Int {
+        guard #available(iOS 17.0, *) else { return 0 }
+        return Activity<PickupActivityAttributes>.activities.first(where: {
+            Self.isDisplayable($0.activityState)
+        })?.content.state.pageIndex ?? 0
     }
 
     private nonisolated static func isDisplayable(_ state: ActivityState) -> Bool {
@@ -203,7 +212,8 @@ final class PickupLiveActivityController: ObservableObject {
                 do {
                     let records = try await repository.records()
                     if currentRevision != revision { continue }
-                    if let state = PickupActivityContent.make(records: records, appearance: appearance) {
+                    if let state = PickupActivityContent.make(records: records, appearance: appearance,
+                                                              pageIndex: client.currentPageIndex) {
                         if let current = session, current.expiresAt > now(),
                            client.activeSessionIDs == [current.id] {
                             phase = "refreshFailed"

@@ -29,9 +29,11 @@
 | 灵动岛 | 支持该功能的 iPhone |
 | 应用内短信设置视频 | iOS 27；其他版本提供文字说明 |
 
-最低部署版本表示工程兼容目标，各系统的实机覆盖情况应随版本验证。仓库源码与商店分发版本可能不同，下载版本以 App Store 为准。
+最低部署版本表示工程兼容目标，各系统的实机覆盖情况应随版本验证。
 
 ## 构建与开发
+
+公开开发基线为 `main`。本次同步对应 App Store 1.3.3（构建 38），贡献代码请从最新的 `main` 创建分支。
 
 工程使用 Swift、SwiftUI、App Intents、Vision、WidgetKit 和 ActivityKit，包含主应用、分享扩展和小组件扩展。在安装对应 iOS SDK 的 Xcode 中打开 `Shouxia.xcodeproj`，选择 `Shouxia` scheme；设备构建需配置签名与 App Group。
 

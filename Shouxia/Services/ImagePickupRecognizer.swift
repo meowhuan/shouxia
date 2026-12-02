@@ -268,7 +268,7 @@ struct ImagePickupExtractor: Sendable {
         // Preserve real spatial gaps as hard boundaries. Zero-height test/legacy rows
         // use semantic boundaries only; a fixed number of neighboring rows isn't evidence.
         var groups: [[RecognizedTextLine]] = [[]]
-        for line in lines {
+        for line in notificationRows(in: lines) {
             // A fresh courier/tracking header after a pickup code starts a new card.
             if courierHeader(in: line.text) != nil,
                groups.last?.contains(where: { PickupRecognitionCore.matches(PickupRecognitionCore.label, in: $0.text) }) == true {
@@ -309,6 +309,34 @@ struct ImagePickupExtractor: Sendable {
             return candidate
         }
     }
+
+    /// Logistics status and a protected recipient address are not pickup notifications.
+    /// Require the recipient UI marker; “送至北门驿站” alone remains a valid input.
+    private func notificationRows(in lines: [RecognizedTextLine]) -> [RecognizedTextLine] {
+        var recipientRows = Set<Int>()
+        if let header = lines.firstIndex(where: { courierHeader(in: $0.text) != nil }),
+           lines[..<header].contains(where: { PickupRecognitionCore.matches(#"距收货地[0-9]+(?:米|公里)"#, in: $0.text) }) {
+            for index in 0..<header where PickupRecognitionCore.matches(
+                #"^[●•\s]*(?:已)?(?:放入|存放至|存放在|送至|送达|到达)(?:代收点|驿站|快递柜|自提柜)[ \t]*$"#, in: lines[index].text) {
+                recipientRows.insert(index)
+            }
+        }
+        for index in lines.indices where PickupRecognitionCore.matches(#"^[◎○●•\s]*(?:送至|送到|配送至|收货地址|收件地址)[ \t:：]*"#, in: lines[index].text) {
+            let end = min(lines.count, index + 8)
+            guard let marker = (index..<end).first(where: {
+                lines[$0].text.contains("取件出示虚拟号") || lines[$0].text.contains("号码保护")
+            }), !(index...marker).contains(where: {
+                PickupRecognitionCore.matches(PickupRecognitionCore.label, in: lines[$0].text)
+            }) else { continue }
+            recipientRows.formUnion(index...marker)
+        }
+        return lines.enumerated().compactMap { index, line in
+            guard !recipientRows.contains(index),
+                  !PickupRecognitionCore.matches(#"^[●•○◎\s]*待取件[ \t]*(?:[0-9]{1,2}[-/.][0-9]{1,2}[ \t]+[0-9]{1,2}[:：][0-9]{2})?[ \t]*$"#, in: line.text)
+            else { return nil }
+            return line
+        }
+    }
     /// Screenshot cards may show an unlabelled shop title and detail above the code.
     /// Require complete local geometry and an address-shaped detail, never a map/store name alone.
     private func pickupCardRows(in lines: [RecognizedTextLine]) -> [RecognizedTextLine] {
@@ -332,7 +360,9 @@ struct ImagePickupExtractor: Sendable {
                   PickupRecognitionCore.matches(#"(?:路|街|巷|村|小区|园|区|楼).*[0-9]"#, in: detail.text),
                   !PickupRecognitionCore.matches(#"取件|取货|包裹|收件|收货|旗舰|商品|订单|电话|地址|物流"#, in: title.text + detail.text)
             else { continue }
-            rows[index - 2] = replacingText(of: title, with: "取件地点：" + title.text)
+            // Geometry has already established the title's field boundary.
+            // Mark it explicitly so later SMS wrap joining cannot append the detail row.
+            rows[index - 2] = replacingText(of: title, with: "取件地点：" + title.text + "，")
         }
         return rows
     }
@@ -369,7 +399,7 @@ struct ImagePickupExtractor: Sendable {
                 values.append(next)
             }
             if let detail = values.last {
-                rows[index] = "取件地址：" + lines[detail].text
+                rows[index] = "取件地址：" + lines[detail].text + "，"
                 for value in values { rows[value] = "" }
             }
         }

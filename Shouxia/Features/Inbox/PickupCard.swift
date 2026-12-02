@@ -1,11 +1,12 @@
 import SwiftUI
 
 struct PickupCard: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let record: PickupRecord
     let isCompleting: Bool
     let onOpen: () -> Void
     let onComplete: () -> Void
-    @ScaledMetric(relativeTo: .title) private var codeSize: CGFloat = 36
+    @ScaledMetric(relativeTo: .title) private var codeSize: CGFloat = 32
 
     var body: some View {
         Button(action: onOpen) {
@@ -21,9 +22,9 @@ struct PickupCard: View {
     }
 
     private var card: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 5) {
-                ShouxiaLocationHeader(location: record.locationDisplayName, brand: record.platform.map { PickupDirectory.displayLabel(for: $0) })
+                ShouxiaLocationHeader(location: record.locationDisplayName, brand: nil)
                 if record.locationSource == .commonDefault {
                     Label("常用取件点", systemImage: "house")
                         .font(.caption2.weight(.medium))
@@ -31,42 +32,50 @@ struct PickupCard: View {
                 }
             }
 
-            ViewThatFits(in: .horizontal) {
-                Text(record.code)
-                    .font(.system(size: codeSize, weight: .bold, design: .rounded))
-                    .monospacedDigit().fixedSize()
-                Text(record.code)
-                    .font(.title3.weight(.bold).monospacedDigit())
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .foregroundStyle(ShouxiaPalette.ink)
-            .accessibilityLabel("取件码 \(record.code)")
+            codeRowLayout {
+                ViewThatFits(in: .horizontal) {
+                    Text(record.code)
+                        .font(.system(size: codeSize, weight: .bold, design: .rounded))
+                        .monospacedDigit().fixedSize()
+                    Text(record.code)
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(ShouxiaPalette.ink)
+                .accessibilityLabel("取件码 \(record.code)")
+                .layoutPriority(1)
 
-            ViewThatFits(in: .horizontal) {
-                HStack { footerContents }.fixedSize()
-                VStack(alignment: .leading, spacing: 6) { footerContents }
-            }
-            .font(.caption)
-            .foregroundStyle(ShouxiaPalette.supportingInk)
+                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
 
+                VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 4) {
+                    if let platform = record.platform {
+                        Text(PickupDirectory.displayLabel(for: platform))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Label { Text(record.createdAt, style: .relative) } icon: { Image(systemName: "clock") }
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption2)
+                .foregroundStyle(ShouxiaPalette.supportingInk)
+            }
         }
-        .padding(.vertical, 19)
-        .padding(.leading, 39)
-        .padding(.trailing, 19)
-        .frame(maxWidth: .infinity, minHeight: 148, alignment: .leading)
+        .padding(.vertical, 14)
+        .padding(.leading, 30)
+        .padding(.trailing, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             ShouxiaPalette.paper,
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
         .overlay(alignment: .topLeading) {
             Circle()
                 .fill(ShouxiaPalette.accent(for: record))
                 .frame(width: 7, height: 7)
-                .padding(.leading, 18)
-                .padding(.top, 22)
+                .padding(.leading, 13)
+                .padding(.top, 20)
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(ShouxiaPalette.line, lineWidth: 1)
         }
         .shadow(
@@ -75,9 +84,10 @@ struct PickupCard: View {
             y: isCompleting ? 4 : 9
         )
     }
-    @ViewBuilder private var footerContents: some View {
-        Label { Text(record.createdAt, style: .relative) } icon: { Image(systemName: "clock") }
-        Label("大字查看", systemImage: "rectangle.expand.vertical")
+    private var codeRowLayout: AnyLayout {
+        dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 0))
     }
 
 }

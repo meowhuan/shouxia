@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
+from pickup_recognition_contracts import generalization_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRIES = ("manual", "automatic", "shared_text", "image_lines")
@@ -75,6 +76,9 @@ def contracts():
                 check["error"] = old["image_lines"]
         cases.append({**sample, "id": "review/" + sample["id"], "expect": checks})
     cases += read_jsonl(ROOT / "docs/recognition/1.2.9/contracts.jsonl")
+    cases += read_jsonl(ROOT / "docs/recognition/1.3.1/contracts.jsonl")
+    cases += read_jsonl(ROOT / "docs/recognition/1.3.1/weekend-contracts.jsonl")
+    cases += generalization_contracts()
     # Meaning-preserving transformations must retain the complete code, across entries.
     for code in ("001234", "A-12-08", "11-4-7319"):
         for label in ("取件码", "提货码", "取件密码"):
@@ -107,6 +111,7 @@ def verify(cases, results):
                       "unresolved": max((x["unresolvedNotificationCount"] for x in items), default=0),
                       "outcome": value["outcome"], "error": value.get("error"),
                       "issues": [x.get("reviewIssue") for x in items],
+                      "location_review": [x["locationRequiresConfirmation"] for x in items],
                       "review_only": all(x.get("reviewIssue") and not x["shouldSelectByDefault"] for x in items)}
             for key, want in expected.items():
                 if key == "review_only" and want is False:
@@ -145,8 +150,9 @@ def main():
     assertions, failures = verify(cases, {x["id"]: x for x in rows})
     summary = {"cases": len(cases), "entry_calls": sum(len(x["expect"]) for x in cases),
                "assertions": assertions, "failures": failures,
+               "contracts_sha256": hashlib.sha256(json.dumps(cases, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
                "source_sets": {name: sum(x["id"].startswith(name + "/") for x in cases)
-                               for name in ("research", "hotfix", "review", "stability", "variation")},
+                               for name in ("research", "hotfix", "review", "stability", "stability-1.3.1", "weekend", "generalization", "variation")},
                "checks_by_field": field_summary(cases, failures),
                "source_sha256": {str(p.relative_to(args.source_root)): hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in (args.source_root / "Shared/PickupRecognitionCore.swift",

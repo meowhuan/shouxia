@@ -7,10 +7,90 @@ final class PickupActivityTests: XCTestCase {
         let legacy = Data(#"{"code":"0012","location":"北门","usesCommonLocation":false,"remainingCount":2,"ended":false}"#.utf8)
         let state = try JSONDecoder().decode(PickupActivityContent.self, from: legacy)
         XCTAssertNil(state.appearance)
+        XCTAssertNil(state.pageItems)
+        XCTAssertNil(state.pageIndex)
+        XCTAssertNil(state.pageCount)
         XCTAssertEqual(state.code, "0012")
         XCTAssertEqual(state.remainingCount, 2)
         let invalid = Data(#"{"code":"0012","location":"北门","usesCommonLocation":false,"remainingCount":2,"ended":false,"appearance":"invalid"}"#.utf8)
         XCTAssertThrowsError(try JSONDecoder().decode(PickupActivityContent.self, from: invalid))
+    }
+
+    func testPagesCoverEveryPendingRecordOnceAndClampAfterCompletion() throws {
+        let now = Date()
+        var records = (0..<5).map { record("100\($0)", time: now.addingTimeInterval(Double($0))) }
+        let pages = try (0..<3).map { page in
+            try XCTUnwrap(PickupActivityContent.make(records: records, pageIndex: page))
+        }
+        XCTAssertEqual(pages.map { $0.displayedItems.map(\.code) },
+                       [["1004", "1003"], ["1002", "1001"], ["1000"]])
+        XCTAssertTrue(pages.allSatisfy { $0.remainingCount == 5 && $0.pageCount == 3 })
+        XCTAssertEqual(PickupActivityContent.make(records: records, pageIndex: -1)?.pageIndex, 0)
+        XCTAssertEqual(PickupActivityContent.make(records: records, pageIndex: Int.max)?.pageIndex, 2)
+        records[0].completedAt = now
+        records[1].archivedAt = now
+        let refreshed = try XCTUnwrap(PickupActivityContent.make(records: records, pageIndex: 2))
+        XCTAssertEqual(refreshed.pageIndex, 1)
+        XCTAssertEqual(refreshed.remainingCount, 3)
+        XCTAssertEqual(refreshed.displayedItems.map(\.code), ["1002"])
+        XCTAssertNil(PickupActivityContent.make(records: [], pageIndex: 2))
+    }
+
+    func testTwoItemsIncludeTheirOwnLocationsAndRoundTripWithoutSendingOtherPages() throws {
+        let now = Date()
+        var records = (0..<100).map { record("100\($0)", time: now.addingTimeInterval(Double($0))) }
+        records[99].location = "北门"
+        records[98].location = "南门"
+        let state = try XCTUnwrap(PickupActivityContent.make(records: records, appearance: .dark))
+        XCTAssertEqual(state.displayedItems.map(\.location), ["北门", "南门"])
+        XCTAssertEqual(state.displayedItems.count, 2)
+        XCTAssertEqual(state.pageCount, 50)
+        XCTAssertEqual(state.remainingCount, 100)
+        let data = try JSONEncoder().encode(state)
+        XCTAssertLessThan(data.count, 4096)
+        XCTAssertEqual(try JSONDecoder().decode(PickupActivityContent.self, from: data), state)
+        XCTAssertEqual(PickupActivityContent.finished.displayedItems, [])
+    }
+
+    func testUnknownLocationsAreNotGroupedAndCommonLocationWarningIsPreserved() throws {
+        let now = Date()
+        var records = [record("1111", time: now), record("2222", time: now.addingTimeInterval(1))]
+        XCTAssertTrue(try XCTUnwrap(PickupActivityContent.make(records: records)).sharesDisplayedLocation)
+        records[0].location = nil
+        records[1].location = nil
+        XCTAssertFalse(try XCTUnwrap(PickupActivityContent.make(records: records)).sharesDisplayedLocation)
+        records[0].location = "北门"
+        records[1].location = "北门"
+        records[0].locationSource = .commonDefault
+        let state = try XCTUnwrap(PickupActivityContent.make(records: records))
+        XCTAssertFalse(state.sharesDisplayedLocation)
+        XCTAssertEqual(state.displayedItems.map(\.usesCommonLocation), [false, true])
+    }
+
+    @MainActor
+    func testRefreshPreservesCurrentPageAndClampsWhenLastPageDisappears() async throws {
+        let c = try await makeContext(); defer { c.cleanup() }
+        for code in ["2345", "3456", "4567", "5678"] {
+            _ = try await c.repository.importText("取件码 \(code)", source: .paste)
+        }
+        c.controller.setEnabled(true)
+        await c.controller.waitUntilIdle()
+        let session = c.controller.session?.id
+        c.client.currentPageIndex = 2
+        c.controller.refresh()
+        await c.controller.waitUntilIdle()
+        XCTAssertEqual(c.client.lastState?.pageIndex, 2)
+        XCTAssertEqual(c.client.lastState?.displayedItems.count, 1)
+        let before = try await c.repository.records()
+        _ = try await c.repository.complete(id: before[0].id)
+        c.controller.setAppearance(.dark)
+        await c.controller.waitUntilIdle()
+        XCTAssertEqual(c.client.lastState?.pageIndex, 1)
+        XCTAssertEqual(c.client.lastState?.remainingCount, 4)
+        XCTAssertEqual(c.client.lastState?.appearance, .dark)
+        XCTAssertEqual(c.controller.session?.id, session)
+        let after = try await c.repository.records()
+        XCTAssertEqual(after.filter { $0.isCompleted }.count, 1)
     }
 
     @MainActor
@@ -259,6 +339,7 @@ final class PickupActivityTests: XCTestCase {
     var isAuthorized = true
     var canStart = true
     var activeSessionIDs: [UUID] = []
+    var currentPageIndex = 0
     var starts = 0
     var lastState: PickupActivityContent?
     var failStart = false

@@ -2,6 +2,134 @@ import XCTest
 @testable import Shouxia
 
 final class PickupRecognitionContractTests: XCTestCase {
+    func testTimestampRoleCannotOverrideDirectPickupLabel() {
+        for separator in [" ", "\n"] {
+            let core = PickupRecognitionCore()
+            let labelled = core.notifications(in: "取件码10-24" + separator + "17:33")[0]
+            XCTAssertEqual(labelled.codes.map(\.value), ["10-24"])
+            XCTAssertEqual(labelled.codes[0].decision, .accepted)
+            let timeline = core.notifications(in: "已到北门驿站，10-24" + separator + "17:33")[0]
+            XCTAssertTrue(timeline.codes.isEmpty)
+            XCTAssertEqual(timeline.analysis.observations.first { $0.value == "10-24" }?.decision, .excluded(.otherNumberRole))
+        }
+    }
+
+    func testConflictingAddressFieldsRequireCorrectionBeforeSelection() throws {
+        for text in ["取件码1234，地址：北门驿站\n南门驿站", "取件码1234，取件地址：北门驿站\n取件地址：南门驿站"] {
+            let blocks = PickupRecognitionCore().notifications(in: text)
+            XCTAssertEqual(blocks.count, 1)
+            XCTAssertNil(blocks[0].location)
+            XCTAssertTrue(blocks[0].locationRequiresConfirmation)
+            var review = PickupCandidateReview(candidates: try PickupSharedTextParser().candidates(from: text))
+            let id = try XCTUnwrap(review.items.first?.id)
+            review.setSelected(true, id: id)
+            XCTAssertEqual(review.selectedCount, 0)
+            try review.update(id: id, code: "1234", location: "北门驿站")
+            XCTAssertEqual(try review.validatedSelection().first?.candidate.location, "北门驿站")
+        }
+    }
+
+    func testWrappedAddressStaysInItsOwnNotification() throws {
+        let text = "【中通】取件码1234，地址：桂树花\n园8号楼1单元102室内快递柜\n【圆通】取件码5678"
+        let blocks = PickupRecognitionCore().notifications(in: text)
+        XCTAssertEqual(blocks.count, 2)
+        let parsed = try PickupParser().parseAll(text)
+        XCTAssertEqual(parsed.map(\.code), ["1234", "5678"])
+        XCTAssertEqual(parsed.map(\.location), ["桂树花园8号楼1单元102室内快递柜", nil])
+    }
+
+    func testTimelineDateAndUnlabelledRoomAreExcludedByRole() throws {
+        for date in ["10-24", "10/24", "10.24"] {
+            let text = "包裹已到北门驿站，\(date) 17:33，1单元1503，取件码5-2-9001"
+            let analysis = PickupRecognitionCore().analyzeCodes(in: text.replacingOccurrences(of: "，取件码5-2-9001", with: ""), allowBareCode: false)
+            XCTAssertTrue(analysis.candidates.isEmpty, text)
+            XCTAssertEqual(analysis.observations.first { $0.value == "1503" }?.decision, .excluded(.otherNumberRole))
+            XCTAssertEqual(try PickupParser().parseAll(text).map(\.code), ["5-2-9001"])
+        }
+        for code in ["10-24", "1503"] {
+            XCTAssertEqual(try PickupParser().parse("已到北门驿站，取件码" + code).code, code)
+        }
+    }
+
+    func testWrappedExplicitAddressKeepsLandmarkAndStopsAtScreenshotChrome() throws {
+        for wrap in [false, true] {
+            let detail = "示例二村丰巢柜边62栋快" + (wrap ? "\n" : "") + "递超市"
+            let text = "【兔喜生活】您有包裹已到达示例二村北门62栋店，取件码为1-1-7001，地址：" + (wrap ? "\n" : "") + detail
+            for automatic in [false, true] {
+                let result = try PickupParser().parseAll(text, requiresLabel: automatic)
+                XCTAssertEqual(result.map(\.location), ["示例二村丰巢柜边62栋快递超市"])
+                XCTAssertFalse(result[0].locationRequiresConfirmation)
+                XCTAssertEqual(result[0].unresolvedNotificationCount, 0)
+            }
+            let strings = (text + "\n十\n信息・短信").components(separatedBy: .newlines)
+            let candidates = try ImagePickupExtractor().candidates(from: strings.enumerated().map { index, row in
+                RecognizedTextLine(text: row, confidence: 0.95, minX: 0.1, midY: 0.9 - Double(index) * 0.03)
+            })
+            XCTAssertEqual(candidates.map(\.location), ["示例二村丰巢柜边62栋快递超市"])
+            XCTAssertTrue(candidates[0].shouldSelectByDefault)
+        }
+        for detail in ["示例二村丰巢柜边63栋快递超市", "其他小区丰巢柜边62栋快递超市", "示例二村南门丰巢柜旁62栋快递超市"] {
+            let result = try PickupParser().parse("已到示例二村北门62栋店，取件码1234，地址：" + detail)
+            XCTAssertNil(result.location)
+            XCTAssertTrue(result.locationRequiresConfirmation)
+        }
+    }
+
+    func testPunctuatedPickupInstructionKeepsLockerLocationWithoutCompartment() throws {
+        for comma in ["", "，", ",", "，\n"] {
+            let text = "【快宝驿站】凭取件码028301" + comma + "前往示例家园10号楼1单元102室内快递柜1号柜快递柜14-19格口取您的包裹"
+            for automatic in [false, true] {
+                let result = try PickupParser().parseAll(text, requiresLabel: automatic)
+                XCTAssertEqual(result.map(\.code), ["028301"])
+                XCTAssertEqual(result.map(\.location), ["示例家园10号楼1单元102室内快递柜1号柜"])
+                XCTAssertFalse(result[0].locationRequiresConfirmation)
+            }
+            XCTAssertEqual(try PickupSharedTextParser().candidates(from: text).map(\.location), ["示例家园10号楼1单元102室内快递柜1号柜"])
+        }
+    }
+
+    func testLogisticsScreenshotKeepsPickupCardAndExcludesRecipientSection() throws {
+        let strings = ["已放入代收点", "距收货地197米", "申通快递 000000000000001", "● 待取件", "• 10-24 17:33",
+                       "【驿站】您的包裹已存放至【兔喜快递超市】，取件", "地址【示例花园北区4号楼店花园北区新.展开",
+                       "示例花园北区4号楼店", "示例市花园北区新4号楼2单元106", "取件码5-2-9001", "复制",
+                       "送至 示例路6号花园北区3号楼", "1单元1503", "号码保护中", "取件出示虚拟号＞"]
+        let lines = strings.enumerated().map { index, row in
+            RecognizedTextLine(text: row, confidence: 0.95, minX: 0.15, midY: 0.95 - Double(index) * 0.03, width: 0.65, height: 0.02)
+        }
+        let candidates = try ImagePickupExtractor().candidates(from: lines)
+        XCTAssertEqual(candidates.map(\.code), ["5-2-9001"])
+        XCTAssertEqual(candidates.map(\.location), ["示例花园北区4号楼店"])
+        XCTAssertTrue(candidates[0].shouldSelectByDefault)
+        XCTAssertEqual(candidates[0].unresolvedNotificationCount, 0)
+    }
+
+    func testScreenshotFilteringPreservesRealPickupAndMissingCode() throws {
+        for text in ["送至 北门驿站，取件码1234", "待取件，取件码1234，取件地址：北门驿站"] {
+            let result = try ImagePickupExtractor().candidates(from: [RecognizedTextLine(text: text, confidence: 0.95, minX: 0, midY: 0.5)])
+            XCTAssertEqual(result.map(\.code), ["1234"])
+        }
+        let text = "【中通】已到北门驿站，取件码1234\n【圆通】已到南门驿站，取件码****"
+        let result = try PickupParser().parseAll(text)
+        XCTAssertEqual(result.map(\.code), ["1234"])
+        XCTAssertEqual(result[0].unresolvedNotificationCount, 1)
+        let truncated = try PickupParser().parse("取件地址：北门驿站…展开，取件码1234")
+        XCTAssertNil(truncated.location)
+        let complete = try PickupParser().parse("取件地址：北门驿站请及时取件…展开，取件码1234")
+        XCTAssertEqual(complete.location, "北门驿站")
+    }
+
+    func testCommaListPreservesFailedItemsAndContinuesToLaterCodes() {
+        for (item, reason) in [("****", PickupRecognitionCore.Exclusion.unreadable),
+                               ("××", .unreadable), ("12", .invalidFormat)] {
+            let text = "取件码1-2-3001，\(item)，1-2-3002，已到北门驿站"
+            let analysis = PickupRecognitionCore().notifications(in: text)[0].analysis
+            XCTAssertEqual(analysis.candidates.map(\.value), ["1-2-3001", "1-2-3002"], text)
+            XCTAssertTrue(analysis.hasUnresolved, text)
+            XCTAssertEqual(analysis.observations.first { $0.value == item }?.decision,
+                           .excluded(reason), text)
+        }
+    }
+
     func testMissingListItemRemainsVisibleWithoutSwallowingLaterCodes() throws {
         let text = "【中通】取件码1234、56****、9012，已到北门驿站"
         let analysis = PickupRecognitionCore().notifications(in: text)[0].analysis

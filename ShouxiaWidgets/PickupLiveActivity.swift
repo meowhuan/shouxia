@@ -1,4 +1,5 @@
 import ActivityKit
+import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -83,23 +84,51 @@ private struct PickupActivityView: View {
             } else if context.pickupIsStale {
                 Label("打开收下更新待取信息", systemImage: "clock")
             } else {
-                HStack {
+                HStack(spacing: 8) {
                     Label("待取 \(context.state.remainingCount) 件", systemImage: "shippingbox.fill")
                         .font(.caption.weight(.semibold))
-                    Spacer(minLength: 8)
-                    Text("收下").font(.caption).foregroundStyle(secondaryInk)
+                        .fixedSize()
+                    Spacer(minLength: 0)
+                    if let pages = context.state.pageCount, pages > 1 {
+                        if #available(iOSApplicationExtension 17.0, *) {
+                            pageControls(pages: pages)
+                        } else {
+                            Text("其余 \(max(0, context.state.remainingCount - 2)) 件 · 打开查看")
+                                .font(.system(size: 10)).foregroundStyle(secondaryInk)
+                        }
+                    } else {
+                        Text("收下").font(.caption).foregroundStyle(secondaryInk)
+                    }
                 }
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(context.state.location).font(.caption.weight(.medium)).lineLimit(2)
-                        if context.state.usesCommonLocation {
-                            Text("常用地点 · 请确认").font(.system(size: 10)).foregroundStyle(secondaryInk)
+                let items = context.state.displayedItems
+                if let first = items.first, context.state.sharesDisplayedLocation {
+                    HStack(alignment: .center, spacing: 12) {
+                        location(first)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            ForEach(items) { item in
+                                Link(destination: PickupSurfaceLink.url(id: item.id)) {
+                                    PickupSurfaceCode(code: item.code, hidden: false, size: 28)
+                                }
+                                .accessibilityLabel("取件码 \(item.code)，打开包裹")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(items) { item in
+                            Link(destination: PickupSurfaceLink.url(id: item.id)) {
+                                HStack(alignment: .center, spacing: 12) {
+                                    location(item).frame(maxWidth: .infinity, alignment: .leading)
+                                    PickupSurfaceCode(code: item.code, hidden: false,
+                                                      size: items.count == 1 ? 32 : 28)
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                }
+                            }
+                            .accessibilityLabel("\(item.location)，取件码 \(item.code)，打开包裹")
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .privacySensitive()
-                    PickupSurfaceCode(code: context.state.code ?? "", hidden: false, size: 32)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
         }
@@ -107,13 +136,57 @@ private struct PickupActivityView: View {
         .foregroundStyle(ink)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    private func location(_ item: PickupActivityItem) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(item.location).font(.caption.weight(.medium)).lineLimit(2)
+            if item.usesCommonLocation {
+                Text("常用地点 · 请确认").font(.system(size: 10)).foregroundStyle(secondaryInk)
+            }
+        }
+        .privacySensitive()
+    }
+
+    @available(iOSApplicationExtension 17.0, *)
+    private func pageControls(pages: Int) -> some View {
+        let page = context.state.pageIndex ?? 0
+        return HStack(spacing: 4) {
+            Button(intent: ChangePickupActivityPageIntent(sessionID: context.attributes.sessionID,
+                                                          pageIndex: page - 1)) {
+                Image(systemName: "chevron.left").frame(width: 40, height: 32)
+                    .background(ink.opacity(0.08), in: Capsule())
+                    .opacity(page == 0 ? 0.3 : 1)
+            }
+            .disabled(page == 0)
+            .accessibilityLabel("上一页取件码")
+            Text("\(page + 1)/\(pages)")
+                .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                .accessibilityLabel("第 \(page + 1) 页，共 \(pages) 页")
+            Button(intent: ChangePickupActivityPageIntent(sessionID: context.attributes.sessionID,
+                                                          pageIndex: page + 1)) {
+                Image(systemName: "chevron.right").frame(width: 40, height: 32)
+                    .background(ink.opacity(0.08), in: Capsule())
+                    .opacity(page == pages - 1 ? 0.3 : 1)
+            }
+            .disabled(page == pages - 1)
+            .accessibilityLabel("下一页取件码")
+        }
+        .font(.system(size: 12, weight: .semibold))
+        .buttonStyle(.plain)
+        .tint(ink)
+    }
+
 }
 
 @available(iOS 17.0, *)
 #Preview("待取信息", as: .content, using: PickupActivityAttributes(sessionID: UUID(), expiresAt: .now.addingTimeInterval(8 * 3600))) {
     PickupLiveActivity()
 } contentStates: {
-    PickupActivityContent(recordID: UUID(), code: "5-5-2210", location: "北门驿站", usesCommonLocation: false, remainingCount: 5, ended: false)
+    PickupActivityContent.preview(count: 1)
+    PickupActivityContent.preview(count: 2)
+    PickupActivityContent.preview(count: 2, sameLocation: false)
+    PickupActivityContent.preview(count: 5)
+    PickupActivityContent.preview(count: 5, pageIndex: 2)
     PickupActivityContent.finished
 }
 
@@ -122,5 +195,16 @@ private extension ActivityViewContext where Attributes == PickupActivityAttribut
     var pickupIsStale: Bool {
         if #available(iOSApplicationExtension 16.2, *) { return isStale }
         return Date() >= attributes.expiresAt
+    }
+}
+
+private extension PickupActivityContent {
+    static func preview(count: Int, sameLocation: Bool = true, pageIndex: Int = 0) -> Self {
+        let items = (0..<count).map { index in
+            PickupSurfaceSnapshot.Item(id: UUID(), code: ["5-5-2210", "2-6-1208", "8-1-3520", "6-2-9017", "3-7-4602"][index],
+                location: sameLocation || index % 2 == 0 ? "示例小区北门快递服务中心" : "南门驿站",
+                locationKey: sameLocation || index % 2 == 0 ? "示例小区北门快递服务中心" : "南门驿站", usesCommonLocation: false)
+        }
+        return make(items: items, pageIndex: pageIndex)!
     }
 }

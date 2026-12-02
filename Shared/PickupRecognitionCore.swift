@@ -97,7 +97,7 @@ enum PickupIdentity {
 }
 
 enum PickupReviewIssue: String, Equatable, Hashable, Sendable {
-    case alternatives, truncated, uncertainNumbers, phoneLike
+    case alternatives, truncated, uncertainNumbers, phoneLike, splitCode
 
     var message: String {
         switch self {
@@ -105,6 +105,7 @@ enum PickupReviewIssue: String, Equatable, Hashable, Sendable {
         case .truncated: "取件码可能被截断，请更正后保存"
         case .uncertainNumbers: "有多个用途不明的数字，请核对取件码后选择"
         case .phoneLike: "取件码格式与电话号码相似，请核对后选择"
+        case .splitCode: "取件码中间可能多了空格，请核对后选择"
         }
     }
 }
@@ -166,18 +167,29 @@ struct PickupRecognitionCore: Sendable {
                     let valueRange = NSRange(location: NSMaxRange(label.range), length: end - NSMaxRange(label.range))
                     let after = ns.substring(with: valueRange)
                     if codes.contains(where: { NSIntersectionRange($0.range, valueRange).length > 0 }) { return false }
-                    // A repeated known value and “凭码取件” refer to the same parcel.
-                    if !codes.isEmpty, ns.substring(with: label.range) == "凭码" { return false }
+                    // A code replaced by a stated correction is resolved by that correction.
+                    if analysis.observations.contains(where: {
+                        $0.exclusion == .superseded && NSIntersectionRange($0.range, valueRange).length > 0
+                    }) { return false }
+                    // A repeated known value refers to the same parcel.
                     if let value = PickupRecognitionCore.capture(#"^[\s:：为是「『“\"'〖【(（]*("# + PickupRecognitionCore.token + #")(?![A-Za-z0-9*-])"#, in: after),
                        codes.contains(where: { $0.value == value.uppercased() }) { return false }
                     if PickupRecognitionCore.matches(#"(?:原|旧)$"#, in: before) { return false }
+                    // Only an explicit “凭取件码…” instruction refers to the known code.
+                    // Another parcel's empty label or “将另行发送” remains an omission.
+                    let refersToCode = ns.substring(with: label.range) == "凭码"
+                        || PickupRecognitionCore.matches(#"凭\s*$"#, in: before)
+                    if !codes.isEmpty, refersToCode,
+                       PickupRecognitionCore.matches(#"^\s*(?:(?:及|和|与)\s*(?:身份码|身份证(?:件)?|有效证件)\s*)?(?:取件|取货|提货|领取|到|至|前往)"#, in: after) { return false }
                     let obsolete = #"^[\s:：]*(?:"# + PickupRecognitionCore.token + #")?[\s]*(?:已)?(?:失效|作废|过期|停用)"#
                     return !PickupRecognitionCore.matches(obsolete, in: after)
                 }
             let instructions = PickupRecognitionCore.regex(#"凭[^，,。；;]{0,40}(?:提货|提取包裹|取件|取货|取包裹|领取)"#)
                 .matches(in: text, range: NSRange(location: 0, length: ns.length))
             let unresolvedInstruction = instructions.contains { instruction in
-                if !codes.isEmpty, ns.substring(with: instruction.range).hasPrefix("凭码") { return false }
+                let instructionText = ns.substring(with: instruction.range)
+                if !codes.isEmpty, instructionText.hasPrefix("凭码")
+                    || !PickupRecognitionCore.matches(#"[A-Za-z0-9*×]"#, in: instructionText) { return false }
                 return !codes.contains { NSIntersectionRange($0.range, instruction.range).length > 0 }
             }
             // An arrival notification with no usable number remains visible as an omission.
@@ -189,6 +201,7 @@ struct PickupRecognitionCore: Sendable {
     static let observedToken = #"[A-Za-z0-9*×]+(?:-[A-Za-z0-9*×]+){0,4}"#
     static let token = #"[A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,4}"#
     static let placeSuffix = #"(?:驿站|快递超市|快递柜|丰巢柜|代收点|服务站|便利店|超市|门卫室|自提柜)"#
+    static let locationField = #"(?:领取地点|取件地点|取件地址|(?<!收货)(?<!收件)地址)[ \t]*[:：]"#
 
     static func normalize(_ input: String) -> String {
         var text = String(String.UnicodeScalarView(input.unicodeScalars.map { scalar in
@@ -210,7 +223,9 @@ struct PickupRecognitionCore: Sendable {
     }
 
     func notifications(in input: String, allowBareCode: Bool = false) -> [Notification] {
-        let text = Self.normalize(input)
+        // An explicit address is one field even when OCR wraps it onto a station-shaped row.
+        // Join it before notification segmentation so a physical wrap cannot invent a parcel.
+        let text = joiningAddressWraps(in: Self.normalize(input))
         let rows = text.components(separatedBy: .newlines)
         var ambiguousPlaces = Set<String>()
         for index in rows.indices where index > 0 && index + 1 < rows.count {
@@ -248,6 +263,7 @@ struct PickupRecognitionCore: Sendable {
             let quotedValue = Self.matches(#"^[A-Za-z0-9*×-]+$"#, in: value)
                 && (value.contains(where: \.isNumber) || value.contains("*") || value.contains("×"))
             guard !quotedValue, !Self.matches(Self.label + #"[\s:：为是]*$"#, in: prefix),
+                  !Self.matches(#"(?:到|至|在|地址)[ \t]*$"#, in: prefix),
                   let range = Range(match.range, in: signed) else { continue }
             signed.insert(contentsOf: "\n\u{001E}", at: range.lowerBound)
         }
@@ -268,7 +284,8 @@ struct PickupRecognitionCore: Sendable {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.isEmpty { continue }
                 let hasCode = currentHasCode
-                let beginsPlace = Self.capture(#"^([^，,。；;\n]{2,60}"# + Self.placeSuffix + #")$"#, in: trimmed) != nil
+                let isLocationField = Self.matches(Self.locationField, in: trimmed)
+                let beginsPlace = !isLocationField && Self.capture(#"^([^，,。；;\n]{2,60}"# + Self.placeSuffix + #")$"#, in: trimmed) != nil
                 let newArrival = Self.matches(#"(?:已到|包裹到|请到|请凭|送至|存放在)"#, in: trimmed)
                 let newLabel = Self.matches(Self.label, in: trimmed)
                 // A second label-only line starts another record. A shared list stays in its block.
@@ -280,8 +297,10 @@ struct PickupRecognitionCore: Sendable {
                     let incomingCode = !codes(in: trimmed, allowBareCode: false).isEmpty
                     let previousPlace = (beginsPlace || newArrival)
                         ? location(in: current.joined(separator: "\n")) : nil
+                    let sameAddressField = beginsPlace && !newArrival && !incomingCode && !followingLabel
+                        && current.contains { Self.matches(Self.locationField, in: $0) }
                     if newLabel || ((beginsPlace || newArrival)
-                        && (previousPlace != nil || incomingCode || followingLabel)) { flush() }
+                        && !sameAddressField && (previousPlace != nil || incomingCode || followingLabel)) { flush() }
                 }
                 current.append(trimmed)
                 currentHasLabel = currentHasLabel || newLabel
@@ -307,7 +326,9 @@ struct PickupRecognitionCore: Sendable {
         var observations: [Code] = []
         var issues: [AnalysisIssue] = []
         let rawToken = Self.observedToken
-        let context = ClassificationContext(numberRoles: numberRoleRanges(in: text), phones: phoneNumberRanges(in: text))
+        let context = ClassificationContext(numberRoles: numberRoleRanges(in: text), phones: phoneNumberRanges(in: text),
+            timestampDates: Self.regex(#"(?<![A-Za-z0-9-])[0-9]{1,2}[-/.][0-9]{1,2}(?=\s+[0-9]{1,2}[:：][0-9]{2})"#)
+                .matches(in: text, range: NSRange(location: 0, length: ns.length)).map(\.range))
         func offer(_ range: NSRange, explicit: Bool, rule: String) {
             guard !observations.contains(where: { $0.range == range }) else { return }
             observations.append(Code(value: ns.substring(with: range).uppercased(),
@@ -321,15 +342,39 @@ struct PickupRecognitionCore: Sendable {
             let pattern = #"^[\s:：为是「『“\"'〖【\[(（]*("# + rawToken + #")(?![A-Za-z0-9*×-])"#
             if let match = Self.regex(pattern).firstMatch(in: remainder, range: NSRange(location: 0, length: (remainder as NSString).length)) {
                 let range = NSRange(location: remainderRange.location + match.range(at: 1).location, length: match.range(at: 1).length)
-                offer(range, explicit: true, rule: "label.direct")
-                var cursor = NSMaxRange(range)
+                let first = ns.substring(with: range)
+                if Self.validCode(first) || first.contains(where: { "*×".contains($0) }) {
+                    offer(range, explicit: true, rule: "label.direct")
+                } else if let split = splitCode(after: range, in: ns, end: end) {
+                    // OCR may insert a space inside one code. Join it only for review.
+                    observations.append(split)
+                } else {
+                    offer(range, explicit: true, rule: "label.direct")
+                }
+                var cursor = NSMaxRange(observations.last?.range ?? range)
+                let firstShape = Self.shape(first)
+                // “、” only lists. A comma also separates clauses, so a following token is a code
+                // only with the first code's shape; a different code shape needs review.
                 // A bad item is still an item. Advance past it and keep scanning the list.
                 while cursor < end {
                     let tail = ns.substring(with: NSRange(location: cursor, length: end - cursor))
-                    let list = #"^[ \t]*(?:…|\.\.\.|[•●□]+)?[ \t]*[、，,][ \t]*("# + rawToken + #")(?![A-Za-z0-9*×-])"#
+                    let list = #"^[ \t]*(?:…|\.\.\.|[•●□]+)?[ \t]*([、，,])[ \t]*("# + rawToken + #")(?![A-Za-z0-9*×-])"#
                     guard let next = Self.regex(list).firstMatch(in: tail, range: NSRange(location: 0, length: (tail as NSString).length)) else { break }
-                    offer(NSRange(location: cursor + next.range(at: 1).location, length: next.range(at: 1).length),
-                          explicit: true, rule: "label.list")
+                    let itemRange = NSRange(location: cursor + next.range(at: 2).location, length: next.range(at: 2).length)
+                    let item = ns.substring(with: itemRange)
+                    if (tail as NSString).substring(with: next.range(at: 1)) != "、", Self.shape(item) != firstShape {
+                        let following = ns.substring(from: NSMaxRange(itemRange))
+                        guard !Self.matches(#"^\d{4}-\d{1,2}-\d{1,2}$"#, in: item),
+                              !Self.matches(#"^[ \t]*(?:前|之前|以前|后|之后|以后|起|件|个|号|栋|楼|单元|室|天|日|月|年|点|分|元)"#, in: following)
+                        else { break }
+                        // Keep masked/invalid observations for the classifier, and keep scanning.
+                        offer(itemRange, explicit: true, rule: "label.list.shape")
+                        if Self.validCode(item), let index = observations.firstIndex(where: { $0.range == itemRange }) {
+                            observations[index].reviewIssue = .uncertainNumbers
+                        }
+                    } else {
+                        offer(itemRange, explicit: true, rule: "label.list")
+                    }
                     cursor += next.range.length
                 }
             } else if remainder.trimmingCharacters(in: .whitespaces).hasPrefix("\n") {
@@ -451,6 +496,26 @@ struct PickupRecognitionCore: Sendable {
         return CodeAnalysis(observations: observations.sorted { $0.range.location < $1.range.location }, issues: issues)
     }
 
+    /// Segment count, character class and final segment length. Masks count as characters.
+    static func shape(_ value: String) -> String {
+        let segments = value.split(separator: "-", omittingEmptySubsequences: false)
+        let classes = segments.map { $0.contains(where: \.isLetter) ? "a" : "d" }.joined()
+        return "\(segments.count):\(classes):\(segments.last?.count ?? 0)"
+    }
+
+    /// “12 3456” after a label: two short parts that only form a valid code together.
+    private func splitCode(after range: NSRange, in ns: NSString, end: Int) -> Code? {
+        let tail = ns.substring(with: NSRange(location: NSMaxRange(range), length: end - NSMaxRange(range)))
+        guard let match = Self.regex(#"^[ \t]+([A-Za-z0-9]+)(?![A-Za-z0-9*×-])"#)
+            .firstMatch(in: tail, range: NSRange(location: 0, length: (tail as NSString).length)) else { return nil }
+        let second = (tail as NSString).substring(with: match.range(at: 1))
+        let value = (ns.substring(with: range) + second).uppercased()
+        guard ns.substring(with: range).count < 4, Self.validCode(value) else { return nil }
+        return Code(value: value, explicit: true, rule: "label.split",
+                    range: NSRange(location: range.location, length: NSMaxRange(range) + NSMaxRange(match.range(at: 1)) - range.location),
+                    reviewIssue: .splitCode)
+    }
+
     func codes(in text: String, allowBareCode: Bool) -> [Code] {
         analyzeCodes(in: text, allowBareCode: allowBareCode).candidates
     }
@@ -458,13 +523,16 @@ struct PickupRecognitionCore: Sendable {
     private struct ClassificationContext {
         let numberRoles: [NSRange]
         let phones: [NSRange]
+        let timestampDates: [NSRange]
     }
 
     private func classify(_ observation: Code, in text: String, context: ClassificationContext) -> Code {
         var code = observation
         let ns = text as NSString
         let after = ns.substring(from: NSMaxRange(code.range))
-        if context.numberRoles.contains(where: { NSIntersectionRange($0, code.range).length > 0 }) {
+        let isDirectLabel = code.rule == "label.direct" || code.rule == "label.row"
+        if context.numberRoles.contains(where: { NSIntersectionRange($0, code.range).length > 0 })
+            || (!isDirectLabel && context.timestampDates.contains(where: { NSIntersectionRange($0, code.range).length > 0 })) {
             code.exclusion = .otherNumberRole
         } else if excluded(code.range, in: text) {
             code.exclusion = .notPickup
@@ -507,9 +575,12 @@ struct PickupRecognitionCore: Sendable {
             #"(?:^|\n)[ \t]*(?:收(?:件人|货人)?[ \t：:]|收货地址|收件地址)(?:(?!"# + Self.label + #")[^，,。；;\n])*"#,
             #"(?:手机(?:号(?:码)?|尾号)?|电话(?:号(?:码)?|尾号)?|客服(?:电话)?|运单(?:号|尾号)?|物流单号|订单(?:号|尾号)|包裹尾号|快件尾号|邮件尾号|尾号|分机(?:号)?|验证码|校验码|房号)[ \t:：为是]*[A-Za-z0-9*×]+(?:[ \t-]+[A-Za-z0-9*×]+)*"#,
             #"(?:于|截止|截至|日期|时间)[ \t:：]*(?:20[0-9]{6})(?:前|之前|日|$)"#,
+            #"(?:日期|时间|截止|截至|于)[ \t:：]*(?:[0-9]{4}[-/.])?[0-9]{1,2}[-/.][0-9]{1,2}(?![0-9-])"#,
             #"[0-9]{4}[ \t]*(?:为|是|系)?(?:包裹|快件|邮件|订单)尾号"#,
             #"(?<![0-9])[0-9]{4}[/年.][0-9]{1,2}[/月.][0-9]{1,2}日?(?![0-9])"#,
             #"(?<![0-9])[0-9]{1,2}[:：][0-9]{2}(?:[:：][0-9]{2})?(?![0-9])"#,
+            // Room numbers often follow the unit without “室”, including OCR line wraps.
+            #"[0-9]+[ \t]*(?:单元|栋|幢|号楼)[ \t\r\n]*[0-9]{3,5}(?![A-Za-z0-9-])"#,
         ]
         var ranges = patterns.flatMap { Self.regex($0).matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range) }
         let ns = text as NSString
@@ -550,37 +621,57 @@ struct PickupRecognitionCore: Sendable {
     func location(in text: String) -> String? { resolveLocation(in: text).value }
 
     private func resolveLocation(in text: String) -> (value: String?, ambiguous: Bool) {
+        let addressText = joiningAddressWraps(in: text)
         // Join physical OCR wraps inside a sentence; retain separate rows for address-label parsing.
         let joined = text.replacingOccurrences(of: "\n", with: "")
+        let movement = #"(?:请(?:您)?[ \t]*)?(?:前往|到|至)"#
         let patterns = [
             #"(?:领取地点|取件地点|取件地址|(?<!收货)(?<!收件)地址)[ \t]*[:：]?[ \t]*([^\n，,。；;]{2,80})"#,
-            Self.label + #"[\s:：为是「『“\"']*"# + Self.token + #"[」』”\"'\s]*(?:到|至|前往)\s*([^，,。；;\n]{2,80})"#,
-            #"凭[\s:：「『“\"']*"# + Self.token + #"[」』”\"'\s]*(?:到|至|前往)\s*([^，,。；;\n]{2,80})"#,
+            Self.label + #"[\s:：为是「『“\"']*"# + Self.token + #"[」』”\"'\s，,]*"# + movement + #"\s*([^，,。；;\n]{2,80})"#,
+            #"凭[\s:：「『“\"']*"# + Self.token + #"[」』”\"'\s，,]*"# + movement + #"\s*([^，,。；;\n]{2,80})"#,
             #"(?:已到达|已到|己到|送达|送至|存放在|存放于|存放至|已存放至|已存入|已放入|请到|包裹到|快件到|快递到)\s*([^，,。；;\n]{2,80})"#,
             #"(?:包裹|快件|快递)(?:已)?在\s*([^，,。；;\n]{2,80})"#,
         ]
         if Self.matches(#"(?:或(?:者)?(?:到|至|前往)|也可到|改到|(?:地点|地址)[^，,。；;\n]{0,20}(?:更正为|更正至))"#, in: text) { return (nil, true) }
         var candidates = Set<String>()
         for pattern in patterns {
-            let source = pattern.hasPrefix("(?:领取地点") ? text : joined
+            let source = pattern.hasPrefix("(?:领取地点") ? addressText : joined
             for match in Self.regex(pattern).matches(in: source, range: NSRange(source.startIndex..., in: source)) {
                 guard let range = Range(match.range(at: 1), in: source),
                       let cleaned = cleanLocation(String(source[range])) else { continue }
                 candidates.insert(cleaned)
             }
         }
+        // A second standalone station after an explicit field is a conflict, not a
+        // wrap to concatenate or a new parcel whose missing code can be ignored.
+        let addressRows = addressText.components(separatedBy: .newlines)
+        for index in addressRows.indices where index > 0 {
+            let row = addressRows[index]
+            if Self.matches(Self.locationField, in: addressRows[index - 1]),
+               Self.matches("^.{2,60}" + Self.placeSuffix + "$", in: row),
+               let place = cleanLocation(row) { candidates.insert(place) }
+        }
+        if candidates.count > 1, let longest = candidates.max(by: { $0.count < $1.count }),
+           candidates.allSatisfy({ longest.contains($0) }) {
+            // “丰巢柜” and “望江路88号丰巢柜” name one place; keep the more specific one.
+            return (longest, false)
+        }
         if candidates.count > 1 {
             // A shop title and its compatible detailed address are one location.
             // Only resolve this relation with shared address evidence; distinct sites stay ambiguous.
             let detailPattern = #"(?<!取件)(?<!收货)(?<!收件)地址[ \t]*[:：]?[ \t]*([^\n，,。；;]{2,80})"#
-            let details = Set(Self.regex(detailPattern).matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match -> String? in
-                guard let range = Range(match.range(at: 1), in: text) else { return nil }
-                return cleanLocation(String(text[range]))
+            let details = Set(Self.regex(detailPattern).matches(in: addressText, range: NSRange(addressText.startIndex..., in: addressText)).compactMap { match -> String? in
+                guard let range = Range(match.range(at: 1), in: addressText) else { return nil }
+                return cleanLocation(String(addressText[range]))
             })
             let titles = candidates.subtracting(details)
             if details.count == 1, titles.count == 1,
                let title = titles.first, let detail = details.first,
                addressDetail(detail, belongsTo: title) { return (title, false) }
+            if details.count == 1, titles.count == 1,
+               let title = titles.first, let detail = details.first,
+               Self.matches(#"(?:柜边|旁边|旁|对面|附近)"#, in: detail),
+               addressDetail(detail, belongsTo: title, allowsLandmark: true) { return (detail, false) }
             return (nil, true)
         }
         if let candidate = candidates.first { return (candidate, false) }
@@ -596,9 +687,47 @@ struct PickupRecognitionCore: Sendable {
         return (unique.count == 1 ? unique.first : nil, unique.count > 1)
     }
 
-    private func addressDetail(_ detail: String, belongsTo title: String) -> Bool {
-        guard !Self.matches(Self.placeSuffix + #"$|店$"#, in: detail),
+    /// Address fields end at semantic boundaries, not at “楼/室/柜” inside their value.
+    /// Two independently complete station rows are kept separate for conflict review.
+    private func joiningAddressWraps(in text: String) -> String {
+        var rows = text.components(separatedBy: .newlines)
+        for index in rows.indices {
+            guard let fragment = Self.capture(Self.locationField + #"[ \t]*([^，,。；;\n]*)$"#, in: rows[index]) else { continue }
+            var value = fragment
+            var next = index + 1
+            while next < rows.count, value.count < 80 {
+                let row = rows[next].trimmingCharacters(in: .whitespaces)
+                guard !row.isEmpty,
+                      !Self.matches(Self.label + #"|[【\[〖]|[:：]|电话|取件|收件|收货|信息|短信|谢谢|感谢|温馨提示|https?://|^(?:请|凭|包裹|快件|已到|已存|送至)"#, in: row),
+                      !Self.validCode(row) else { break }
+                let completePlace = Self.matches(Self.placeSuffix + #"$|店$"#, in: value)
+                let continuation = Self.matches(#"^(?:边|旁|对面|附近|内|外|室内|门口|快递柜|快递超市|[0-9])"#, in: row)
+                if completePlace && !continuation {
+                    if row.count == 1 || Self.matches("^.{2,60}" + Self.placeSuffix + "$", in: row) { break }
+                    if !Self.matches(#"路|街|巷|村|园|楼|栋|单元|室|柜|店|[0-9]"#, in: row) { break }
+                }
+                rows[index] += row
+                rows[next] = ""
+                value += row
+                next += 1
+                if Self.matches(#"[，,。；;]"#, in: row) { break }
+            }
+        }
+        return rows.joined(separator: "\n")
+    }
+
+    private func addressDetail(_ detail: String, belongsTo title: String, allowsLandmark: Bool = false) -> Bool {
+        guard (allowsLandmark || !Self.matches(Self.placeSuffix + #"$|店$"#, in: detail)),
               Self.matches(#"[0-9].*(?:号|栋|楼|单元|室|[0-9]$)"#, in: detail) else { return false }
+        if allowsLandmark {
+            for suffix in ["门", "区"] {
+                let directions = ["东", "南", "西", "北"].map { $0 + suffix }
+                let titleDirections = Set(directions.filter { title.contains($0) })
+                let detailDirections = Set(directions.filter { detail.contains($0) })
+                if !titleDirections.isEmpty, !detailDirections.isEmpty,
+                   titleDirections != detailDirections { return false }
+            }
+        }
         // An explicit title repeated in an address is direct evidence.
         if detail.contains(title) { return true }
         let buildingPattern = #"[0-9]+(?:号)?(?:楼|栋)"#
@@ -626,15 +755,55 @@ struct PickupRecognitionCore: Sendable {
 
     private func cleanLocation(_ raw: String) -> String? {
         var value = raw
-        for delimiter in [Self.label, #"(?:请|及时|尽快|领取|取件|取货|取包裹|来取|电话|联系|咨询|询\d|格口)"#] {
+        value = value.replacingOccurrences(of: #"(?:快递柜)?[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*格口.*$"#, with: "", options: .regularExpression)
+        for delimiter in [Self.label, #"(?:请|及时|尽快|领取|取件|取货|取(?:您|你)?的?(?:包裹|快件|快递|邮件)|来取|电话|联系|咨询|询\d|格口)"#] {
             if let match = Self.regex(delimiter).firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
                let range = Range(match.range, in: value) { value = String(value[..<range.lowerBound]) }
         }
+        guard !Self.matches(#"展开|…|\.\.\."#, in: value) else { return nil }
+        if let name = Self.capture(#"^[【\[]([^】\]]+)[】\]]$"#, in: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+           PickupDirectory.services.contains(where: { entry in
+               entry.aliases.contains { name == $0 || name == $0 + "快递超市" }
+           }) { return nil }
+        // Trim a code suffix, preserving address components such as “A 座” and “1234 座”.
+        let locationNS = value as NSString
+        let codeSuffix = #"\s+(码(?=\s|[:：A-Za-z0-9*×]|$)|"# + Self.observedToken + #"(?=\s|$))"#
+        for match in Self.regex(codeSuffix).matches(in: value, range: NSRange(location: 0, length: locationNS.length)) {
+            let token = locationNS.substring(with: match.range(at: 1))
+            guard token == "码" || Self.validCode(token) || token.contains(where: { "*×".contains($0) }) else { continue }
+            let after = locationNS.substring(from: NSMaxRange(match.range))
+            guard !Self.matches(#"^\s*(?:号|栋|幢|楼|单元|室|座|区|层|排|巷|弄|街|路)"#, in: after) else { continue }
+            value = locationNS.substring(to: match.range.location)
+            break
+        }
         // A locker compartment is distinct from the locker location.
         value = value.replacingOccurrences(of: #"(?<=号柜)[A-Za-z0-9-]+$"#, with: "", options: .regularExpression)
-        value = value.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        // Opening hours or a phone note in brackets describe the place; the closing bracket may be cut.
+        value = value.replacingOccurrences(
+            of: #"[（(][^（()）]*(?:营业时|时间|电话|[0-9]{1,2}[:：][0-9]{2})[^（()）]*(?:[）)]|$)"#,
+            with: "", options: .regularExpression)
+        value = value.replacingOccurrences(of: #"^了"#, with: "", options: .regularExpression)
+        value = Self.balancedBrackets(value)
         guard (2...80).contains(value.count), !["这里", "那里", "代收点", "到了"].contains(value),
               !Self.matches(#"\d{10,}|https?://|[【】\[\]]|验证码"#, in: value) else { return nil }
+        return value
+    }
+
+    /// Trims edge punctuation but keeps a closing bracket that matches an opening one.
+    static func balancedBrackets(_ raw: String) -> String {
+        let pairs: [Character: Character] = ["（": "）", "(": ")", "【": "】", "「": "」", "『": "』"]
+        let closers = String(pairs.values)
+        let edges = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        var value = raw.trimmingCharacters(in: edges.subtracting(CharacterSet(charactersIn: closers)))
+        while let last = value.last, let open = pairs.first(where: { $0.value == last })?.key,
+              value.filter({ $0 == open }).count < value.filter({ $0 == last }).count {
+            value.removeLast()
+            value = value.trimmingCharacters(in: edges.subtracting(CharacterSet(charactersIn: closers)))
+        }
+        // A wrap may cut the closing bracket; restore it rather than show a dangling opener.
+        for (open, close) in pairs where value.filter({ $0 == open }).count > value.filter({ $0 == close }).count {
+            value.append(close)
+        }
         return value
     }
 
